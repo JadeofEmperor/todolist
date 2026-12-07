@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "updatedAt": "2026-12-07T16:27:14.386Z",
+  "projects": [
+    {
+      "id": "all",
+      "name": "所有任务",
+      "icon": "📋",
+      "color": "#8b5cf6",
+      "builtin": true
+    }
+  ],
+  "todos": []
+}

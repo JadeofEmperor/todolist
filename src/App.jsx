@@ -1,25 +1,54 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, useCallback } from 'react'
 import './App.css'
 
 const DEFAULT_PROJECT = { id: 'all', name: '所有任务', icon: '📋', color: '#8b5cf6', builtin: true }
+const UNASSIGNED_KEY = '__unassigned__'
+
 const PRIORITIES = {
   high: { label: '高', color: '#ef4444', icon: '🔴', weight: 0 },
   medium: { label: '中', color: '#f59e0b', icon: '🟡', weight: 1 },
   low: { label: '低', color: '#10b981', icon: '🟢', weight: 2 },
 }
 
+function normalizeTodos(arr) {
+  if (!Array.isArray(arr)) return []
+  return arr
+    .map((t, idx) => ({
+      id: t?.id ?? `${Date.now()}-${idx}`,
+      title: String(t?.title ?? t?.text ?? '').trim(),
+      description: typeof t?.description === 'string' ? t.description : '',
+      completed: Boolean(t?.completed),
+      pinned: Boolean(t?.pinned),
+      createdAt: t?.createdAt || new Date().toISOString(),
+      updatedAt: t?.updatedAt || null,
+      projectId: t?.projectId && t.projectId !== 'all' ? String(t.projectId) : null,
+      dueDate: t?.dueDate || null,
+      priority: PRIORITIES[t?.priority] ? t.priority : 'medium',
+    }))
+    .filter(t => t.title)
+}
+
 function migrateTodos(raw) {
   if (!raw) return []
   try {
-    const arr = JSON.parse(raw)
-    return arr.map(t => ({
-      dueDate: null,
-      priority: 'medium',
-      ...t,
-    }))
+    return normalizeTodos(JSON.parse(raw))
   } catch {
     return []
   }
+}
+
+function normalizeProjects(raw) {
+  if (!Array.isArray(raw)) return [DEFAULT_PROJECT]
+  const custom = raw
+    .filter(p => p && p.id && p.id !== 'all')
+    .map(p => ({
+      id: String(p.id),
+      name: String(p.name || '未命名项目'),
+      icon: p.icon || '📁',
+      color: p.color || '#8b5cf6',
+      builtin: false,
+    }))
+  return [DEFAULT_PROJECT, ...custom]
 }
 
 function startOfToday() {
@@ -46,41 +75,159 @@ function App() {
   const [todos, setTodos] = useState(() => {
     const saved = localStorage.getItem('todolist_v3')
     if (saved) {
-      try { return JSON.parse(saved) } catch { /* fallthrough */ }
+      try { return normalizeTodos(JSON.parse(saved)) } catch { /* fallthrough */ }
     }
     return migrateTodos(localStorage.getItem('todolist_v2'))
   })
   const [projects, setProjects] = useState(() => {
     const saved = localStorage.getItem('todolist_projects')
-    return saved ? JSON.parse(saved) : [DEFAULT_PROJECT]
+    if (saved) {
+      try { return normalizeProjects(JSON.parse(saved)) } catch { /* fallthrough */ }
+    }
+    return [DEFAULT_PROJECT]
   })
   const [currentProject, setCurrentProject] = useState('all')
+  const [hiddenProjectsInAll, setHiddenProjectsInAll] = useState(() => {
+    const saved = localStorage.getItem('todolist_hidden_in_all')
+    if (saved) {
+      try {
+        const parsed = JSON.parse(saved)
+        return Array.isArray(parsed) ? parsed : []
+      } catch { /* fallthrough */ }
+    }
+    return []
+  })
+
   const [input, setInput] = useState('')
+  const [inputDescription, setInputDescription] = useState('')
   const [inputDueDate, setInputDueDate] = useState('')
   const [inputPriority, setInputPriority] = useState('medium')
+  const [inputProjectId, setInputProjectId] = useState('')
   const [showInputOptions, setShowInputOptions] = useState(false)
+
   const [filter, setFilter] = useState('all')
   const [sortBy, setSortBy] = useState('created')
+  const [expandedDescriptions, setExpandedDescriptions] = useState({})
+
   const [editingId, setEditingId] = useState(null)
-  const [editingText, setEditingText] = useState('')
+  const [editingTitle, setEditingTitle] = useState('')
+  const [editingDescription, setEditingDescription] = useState('')
   const [editingDueDate, setEditingDueDate] = useState('')
   const [editingPriority, setEditingPriority] = useState('medium')
+  const [editingTodoProjectId, setEditingTodoProjectId] = useState('')
+
   const [showNewProject, setShowNewProject] = useState(false)
   const [newProjectName, setNewProjectName] = useState('')
   const [newProjectColor, setNewProjectColor] = useState('#8b5cf6')
   const [editingProjectId, setEditingProjectId] = useState(null)
   const [editingProjectName, setEditingProjectName] = useState('')
+
   const [theme, setTheme] = useState(() => localStorage.getItem('todolist_theme') || 'auto')
   const [now, setNow] = useState(Date.now())
+  const [syncStatus, setSyncStatus] = useState('connecting') // 'connecting' | 'connected' | 'offline'
+
+  const [showAiModal, setShowAiModal] = useState(false)
+  const [aiJsonInput, setAiJsonInput] = useState('')
+  const [aiImportMode, setAiImportMode] = useState('merge') // 'merge' | 'replace'
+  const [aiImportError, setAiImportError] = useState('')
+
   const fileInputRef = useRef(null)
+  const hydratedRef = useRef(false)
+  const skipNextSaveRef = useRef(false)
+  const isSavingRef = useRef(false)
+  const lastFileMtimeRef = useRef(null)
+  const todosRef = useRef(todos)
+  const projectsRef = useRef(projects)
 
   useEffect(() => {
-    localStorage.setItem('todolist_v3', JSON.stringify(todos))
+    todosRef.current = todos
   }, [todos])
 
   useEffect(() => {
-    localStorage.setItem('todolist_projects', JSON.stringify(projects))
+    projectsRef.current = projects
   }, [projects])
+
+  const savePlanToServer = useCallback(async (nextProjects, nextTodos) => {
+    isSavingRef.current = true
+    try {
+      const res = await fetch('/api/plan', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ projects: nextProjects, todos: nextTodos }),
+      })
+      if (!res.ok) throw new Error('Failed to save')
+      const data = await res.json()
+      lastFileMtimeRef.current = data.fileMtime ?? null
+      setSyncStatus('connected')
+    } catch {
+      setSyncStatus('offline')
+    } finally {
+      isSavingRef.current = false
+    }
+  }, [])
+
+  const fetchPlanFromServer = useCallback(async (isInitial = false) => {
+    if (isSavingRef.current) return
+    try {
+      const res = await fetch('/api/plan', { cache: 'no-store' })
+      if (!res.ok) throw new Error('API unavailable')
+      const data = await res.json()
+      setSyncStatus('connected')
+
+      if (isInitial) {
+        const serverHasData = (data.todos?.length || 0) > 0 || (data.projects?.length || 0) > 1
+        const localHasData = todosRef.current.length > 0 || projectsRef.current.length > 1
+
+        if (!serverHasData && localHasData) {
+          await savePlanToServer(projectsRef.current, todosRef.current)
+          hydratedRef.current = true
+          return
+        }
+      }
+
+      if (data.fileMtime !== lastFileMtimeRef.current) {
+        lastFileMtimeRef.current = data.fileMtime ?? null
+        skipNextSaveRef.current = true
+        setProjects(normalizeProjects(data.projects))
+        setTodos(normalizeTodos(data.todos))
+      }
+      hydratedRef.current = true
+    } catch {
+      setSyncStatus('offline')
+      hydratedRef.current = true
+    }
+  }, [savePlanToServer])
+
+  useEffect(() => {
+    fetchPlanFromServer(true)
+    const poll = setInterval(() => fetchPlanFromServer(false), 2500)
+    const onFocus = () => fetchPlanFromServer(false)
+    window.addEventListener('focus', onFocus)
+    return () => {
+      clearInterval(poll)
+      window.removeEventListener('focus', onFocus)
+    }
+  }, [fetchPlanFromServer])
+
+  useEffect(() => {
+    localStorage.setItem('todolist_v3', JSON.stringify(todos))
+    localStorage.setItem('todolist_projects', JSON.stringify(projects))
+
+    if (!hydratedRef.current) return
+    if (skipNextSaveRef.current) {
+      skipNextSaveRef.current = false
+      return
+    }
+
+    const timer = setTimeout(() => {
+      savePlanToServer(projects, todos)
+    }, 300)
+    return () => clearTimeout(timer)
+  }, [todos, projects, savePlanToServer])
+
+  useEffect(() => {
+    localStorage.setItem('todolist_hidden_in_all', JSON.stringify(hiddenProjectsInAll))
+  }, [hiddenProjectsInAll])
 
   useEffect(() => {
     localStorage.setItem('todolist_theme', theme)
@@ -100,31 +247,38 @@ function App() {
   const addTodo = () => {
     const trimmed = input.trim()
     if (!trimmed) return
+    const targetProjectId = currentProject === 'all'
+      ? (inputProjectId || null)
+      : currentProject
     setTodos([
       ...todos,
       {
         id: Date.now(),
-        text: trimmed,
+        title: trimmed,
+        description: inputDescription.trim(),
         completed: false,
         pinned: false,
         createdAt: new Date().toISOString(),
-        projectId: currentProject === 'all' ? null : currentProject,
+        updatedAt: null,
+        projectId: targetProjectId,
         dueDate: inputDueDate || null,
         priority: inputPriority,
       },
     ])
     setInput('')
+    setInputDescription('')
     setInputDueDate('')
     setInputPriority('medium')
+    setInputProjectId('')
     setShowInputOptions(false)
   }
 
   const toggleTodo = (id) => {
-    setTodos(todos.map(t => t.id === id ? { ...t, completed: !t.completed } : t))
+    setTodos(todos.map(t => t.id === id ? { ...t, completed: !t.completed, updatedAt: new Date().toISOString() } : t))
   }
 
   const togglePin = (id) => {
-    setTodos(todos.map(t => t.id === id ? { ...t, pinned: !t.pinned } : t))
+    setTodos(todos.map(t => t.id === id ? { ...t, pinned: !t.pinned, updatedAt: new Date().toISOString() } : t))
   }
 
   const deleteTodo = (id) => {
@@ -133,22 +287,26 @@ function App() {
 
   const startEditing = (todo) => {
     setEditingId(todo.id)
-    setEditingText(todo.text)
+    setEditingTitle(todo.title)
+    setEditingDescription(todo.description || '')
     setEditingDueDate(todo.dueDate || '')
     setEditingPriority(todo.priority || 'medium')
+    setEditingTodoProjectId(todo.projectId || '')
   }
 
   const saveEdit = () => {
-    const trimmed = editingText.trim()
+    const trimmed = editingTitle.trim()
     if (!trimmed) {
       setEditingId(null)
       return
     }
     setTodos(todos.map(t => t.id === editingId ? {
       ...t,
-      text: trimmed,
+      title: trimmed,
+      description: editingDescription.trim(),
       dueDate: editingDueDate || null,
       priority: editingPriority,
+      projectId: editingTodoProjectId || null,
       updatedAt: new Date().toISOString(),
     } : t))
     setEditingId(null)
@@ -156,7 +314,8 @@ function App() {
 
   const cancelEdit = () => {
     setEditingId(null)
-    setEditingText('')
+    setEditingTitle('')
+    setEditingDescription('')
   }
 
   const clearCompleted = () => {
@@ -177,6 +336,7 @@ function App() {
   const deleteProject = (id) => {
     setProjects(projects.filter(p => p.id !== id))
     setTodos(todos.map(t => t.projectId === id ? { ...t, projectId: null } : t))
+    setHiddenProjectsInAll(prev => prev.filter(pid => pid !== id))
     if (currentProject === id) setCurrentProject('all')
   }
 
@@ -193,6 +353,16 @@ function App() {
     }
     setProjects(projects.map(p => p.id === editingProjectId ? { ...p, name: trimmed } : p))
     setEditingProjectId(null)
+  }
+
+  const toggleProjectVisibilityInAll = (key) => {
+    setHiddenProjectsInAll(prev =>
+      prev.includes(key) ? prev.filter(k => k !== key) : [...prev, key]
+    )
+  }
+
+  const toggleDescriptionExpand = (id) => {
+    setExpandedDescriptions(prev => ({ ...prev, [id]: !prev[id] }))
   }
 
   const formatTime = (isoStr) => {
@@ -228,7 +398,7 @@ function App() {
   }
 
   const exportData = () => {
-    const data = { todos, projects, exportedAt: new Date().toISOString() }
+    const data = { version: 1, todos, projects, exportedAt: new Date().toISOString() }
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
@@ -245,8 +415,8 @@ function App() {
     reader.onload = (ev) => {
       try {
         const data = JSON.parse(ev.target.result)
-        if (data.todos) setTodos(migrateTodos(JSON.stringify(data.todos)))
-        if (data.projects && Array.isArray(data.projects)) setProjects(data.projects)
+        if (data.todos) setTodos(normalizeTodos(data.todos))
+        if (data.projects && Array.isArray(data.projects)) setProjects(normalizeProjects(data.projects))
         alert('导入成功！')
       } catch {
         alert('导入失败：文件格式不正确')
@@ -254,6 +424,38 @@ function App() {
     }
     reader.readAsText(file)
     e.target.value = ''
+  }
+
+  const applyAiJsonImport = () => {
+    setAiImportError('')
+    try {
+      const parsed = JSON.parse(aiJsonInput)
+      const incomingTodos = Array.isArray(parsed) ? parsed : (parsed.todos || [])
+      const incomingProjects = Array.isArray(parsed?.projects) ? parsed.projects : []
+      const normalizedTodos = normalizeTodos(incomingTodos)
+
+      if (aiImportMode === 'replace') {
+        if (incomingProjects.length > 0) setProjects(normalizeProjects(incomingProjects))
+        setTodos(normalizedTodos)
+      } else {
+        if (incomingProjects.length > 0) {
+          setProjects(prev => {
+            const map = new Map(prev.map(p => [p.id, p]))
+            normalizeProjects(incomingProjects).forEach(p => map.set(p.id, p))
+            return normalizeProjects(Array.from(map.values()))
+          })
+        }
+        setTodos(prev => {
+          const map = new Map(prev.map(t => [String(t.id), t]))
+          normalizedTodos.forEach(t => map.set(String(t.id), t))
+          return Array.from(map.values())
+        })
+      }
+      setAiJsonInput('')
+      setShowAiModal(false)
+    } catch (err) {
+      setAiImportError('JSON 解析失败：' + (err.message || '请检查格式'))
+    }
   }
 
   const isToday = (dateStr) => dateStr && daysBetween(dateStr) === 0
@@ -264,13 +466,19 @@ function App() {
     return days >= 0 && days <= 7
   }
 
-  const filtered = todos
+  const isVisibleInAll = (todo) => {
+    const hasValidProject = todo.projectId && projects.some(p => p.id === todo.projectId && !p.builtin)
+    const key = hasValidProject ? todo.projectId : UNASSIGNED_KEY
+    return !hiddenProjectsInAll.includes(key)
+  }
+
+  const scopeTodos = todos.filter(t => {
+    if (currentProject !== 'all') return t.projectId === currentProject
+    return isVisibleInAll(t)
+  })
+
+  const filtered = scopeTodos
     .filter(t => {
-      if (currentProject !== 'all') {
-        if (t.projectId !== currentProject) return false
-      } else if (t.projectId) {
-        return false
-      }
       if (filter === 'active') return !t.completed
       if (filter === 'completed') return t.completed
       if (filter === 'today') return !t.completed && isToday(t.dueDate)
@@ -296,20 +504,18 @@ function App() {
   const activeCount = filtered.filter(t => !t.completed).length
   const completedCount = filtered.filter(t => t.completed).length
 
-  const projectCounts = projects.map(p => ({
-    ...p,
-    count: p.id === 'all'
-      ? todos.filter(t => !t.projectId).length
-      : todos.filter(t => t.projectId === p.id).length,
-  }))
-
-  const scopeTodos = todos.filter(t => {
-    if (currentProject !== 'all') return t.projectId === currentProject
-    return !t.projectId
+  const projectCounts = projects.map(p => {
+    const list = p.id === 'all' ? todos : todos.filter(t => t.projectId === p.id)
+    return {
+      ...p,
+      totalCount: list.length,
+      activeCount: list.filter(t => !t.completed).length,
+    }
   })
+
+  const customProjects = projects.filter(p => !p.builtin)
   const todayCount = scopeTodos.filter(t => !t.completed && isToday(t.dueDate)).length
   const overdueCount = scopeTodos.filter(t => isOverdue(t)).length
-
   const todayStr = new Date().toISOString().slice(0, 10)
 
   return (
@@ -320,7 +526,7 @@ function App() {
         </div>
 
         <div className="sidebar-section">
-          <div className="sidebar-section-title">项目</div>
+          <div className="sidebar-section-title">项目（未完成 / 总数）</div>
           <ul className="project-list">
             {projectCounts.map(project => (
               <li key={project.id}>
@@ -345,7 +551,12 @@ function App() {
                   ) : (
                     <span className="project-name">{project.name}</span>
                   )}
-                  <span className="project-count">{project.count}</span>
+                  <span
+                    className="project-count"
+                    title={`未完成 ${project.activeCount} / 共 ${project.totalCount} 项`}
+                  >
+                    <span className="count-active">{project.activeCount}</span>/{project.totalCount}
+                  </span>
                   {!project.builtin && editingProjectId !== project.id && (
                     <div className="project-actions" onClick={(e) => e.stopPropagation()}>
                       <button className="mini-btn" title="重命名" onClick={() => startEditProject(project)}>✏️</button>
@@ -393,8 +604,17 @@ function App() {
         </div>
 
         <div className="sidebar-footer">
-          <div className="sidebar-section-title">数据</div>
+          <div className="sidebar-section-title">数据与 AI 同步</div>
+          <div className="sync-status-row">
+            <span className={`sync-pill ${syncStatus}`}>
+              {syncStatus === 'connected' ? '🟢 已同步 data/plan.json' : syncStatus === 'connecting' ? '⏳ 连接中...' : '🟡 仅浏览器存储'}
+            </span>
+            {syncStatus === 'connected' && (
+              <button className="mini-btn" title="立即从文件同步" onClick={() => fetchPlanFromServer(false)}>🔄</button>
+            )}
+          </div>
           <div className="data-actions">
+            <button className="data-btn" onClick={() => setShowAiModal(true)}>🤖 AI 计划粘贴导入</button>
             <button className="data-btn" onClick={exportData}>📤 导出备份</button>
             <button className="data-btn" onClick={() => fileInputRef.current?.click()}>📥 导入备份</button>
             <input
@@ -445,7 +665,7 @@ function App() {
           <input
             type="text"
             className="todo-input"
-            placeholder="添加新任务..."
+            placeholder="添加新任务标题..."
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => e.key === 'Enter' && addTodo()}
@@ -454,7 +674,7 @@ function App() {
           <button
             className="options-toggle"
             onClick={() => setShowInputOptions(v => !v)}
-            title="截止日期 / 优先级"
+            title="详细说明 / 截止日期 / 优先级"
           >
             ⚙️
           </button>
@@ -462,33 +682,92 @@ function App() {
         </div>
 
         {showInputOptions && (
-          <div className="input-options">
-            <label className="option-field">
-              <span>📅 截止日期</span>
-              <input
-                type="date"
-                value={inputDueDate}
-                min={todayStr}
-                onChange={(e) => setInputDueDate(e.target.value)}
-              />
-              {inputDueDate && (
-                <button className="clear-small" onClick={() => setInputDueDate('')} title="清除">×</button>
-              )}
-            </label>
-            <div className="option-field">
-              <span>优先级</span>
-              <div className="priority-picker">
-                {Object.entries(PRIORITIES).map(([key, p]) => (
-                  <button
-                    key={key}
-                    className={`pri-btn ${inputPriority === key ? 'active' : ''}`}
-                    style={{ borderColor: inputPriority === key ? p.color : 'var(--border)', color: inputPriority === key ? p.color : 'var(--text)' }}
-                    onClick={() => setInputPriority(key)}
+          <div className="input-options-panel">
+            <textarea
+              className="desc-input"
+              rows={2}
+              placeholder="详细说明（可选，支持多行；按 Ctrl+Enter 快速添加）"
+              value={inputDescription}
+              onChange={(e) => setInputDescription(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) addTodo()
+              }}
+            />
+            <div className="input-options">
+              {currentProject === 'all' && customProjects.length > 0 && (
+                <label className="option-field">
+                  <span>📁 项目</span>
+                  <select
+                    className="project-select"
+                    value={inputProjectId}
+                    onChange={(e) => setInputProjectId(e.target.value)}
                   >
-                    {p.icon} {p.label}
-                  </button>
-                ))}
+                    <option value="">未归类</option>
+                    {customProjects.map(p => (
+                      <option key={p.id} value={p.id}>{p.icon} {p.name}</option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              <label className="option-field">
+                <span>📅 截止日期</span>
+                <input
+                  type="date"
+                  value={inputDueDate}
+                  min={todayStr}
+                  onChange={(e) => setInputDueDate(e.target.value)}
+                />
+                {inputDueDate && (
+                  <button className="clear-small" onClick={() => setInputDueDate('')} title="清除">×</button>
+                )}
+              </label>
+              <div className="option-field">
+                <span>优先级</span>
+                <div className="priority-picker">
+                  {Object.entries(PRIORITIES).map(([key, p]) => (
+                    <button
+                      key={key}
+                      className={`pri-btn ${inputPriority === key ? 'active' : ''}`}
+                      style={{ borderColor: inputPriority === key ? p.color : 'var(--border)', color: inputPriority === key ? p.color : 'var(--text)' }}
+                      onClick={() => setInputPriority(key)}
+                    >
+                      {p.icon} {p.label}
+                    </button>
+                  ))}
+                </div>
               </div>
+            </div>
+          </div>
+        )}
+
+        {currentProject === 'all' && customProjects.length > 0 && (
+          <div className="project-visibility-bar">
+            <span className="visibility-label">可见项目</span>
+            <div className="visibility-chips">
+              <button
+                className={`vis-chip ${!hiddenProjectsInAll.includes(UNASSIGNED_KEY) ? 'visible' : ''}`}
+                onClick={() => toggleProjectVisibilityInAll(UNASSIGNED_KEY)}
+              >
+                {!hiddenProjectsInAll.includes(UNASSIGNED_KEY) ? '✓ ' : ''}未归类
+              </button>
+              {customProjects.map(p => {
+                const isVis = !hiddenProjectsInAll.includes(p.id)
+                return (
+                  <button
+                    key={p.id}
+                    className={`vis-chip ${isVis ? 'visible' : ''}`}
+                    style={isVis ? { borderColor: p.color, color: p.color, background: p.color + '18' } : undefined}
+                    onClick={() => toggleProjectVisibilityInAll(p.id)}
+                  >
+                    {isVis ? '✓ ' : ''}{p.icon} {p.name}
+                  </button>
+                )
+              })}
+              {hiddenProjectsInAll.length > 0 && (
+                <button className="vis-reset-btn" onClick={() => setHiddenProjectsInAll([])}>
+                  全部显示
+                </button>
+              )}
             </div>
           </div>
         )}
@@ -521,10 +800,12 @@ function App() {
             </li>
           ) : (
             filtered.map(todo => {
-              const project = projects.find(p => p.id === todo.projectId)
+              const project = projects.find(p => p.id === todo.projectId && !p.builtin)
               const dueInfo = getDueInfo(todo)
               const pri = PRIORITIES[todo.priority] || PRIORITIES.medium
               const isEditing = editingId === todo.id
+              const isLongDesc = (todo.description || '').length > 140 || (todo.description || '').split('\n').length > 3
+              const isDescExpanded = Boolean(expandedDescriptions[todo.id])
               return (
                 <li
                   key={todo.id}
@@ -543,15 +824,42 @@ function App() {
                       <div className="edit-card">
                         <input
                           className="edit-input"
-                          value={editingText}
-                          onChange={(e) => setEditingText(e.target.value)}
+                          placeholder="任务标题"
+                          value={editingTitle}
+                          onChange={(e) => setEditingTitle(e.target.value)}
                           onKeyDown={(e) => {
                             if (e.key === 'Enter') saveEdit()
                             if (e.key === 'Escape') cancelEdit()
                           }}
                           autoFocus
                         />
+                        <textarea
+                          className="edit-desc-input"
+                          rows={3}
+                          placeholder="详细说明（可选，Ctrl+Enter 保存）"
+                          value={editingDescription}
+                          onChange={(e) => setEditingDescription(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) saveEdit()
+                            if (e.key === 'Escape') cancelEdit()
+                          }}
+                        />
                         <div className="edit-card-options">
+                          {customProjects.length > 0 && (
+                            <label className="option-field small">
+                              <span>📁</span>
+                              <select
+                                className="project-select"
+                                value={editingTodoProjectId}
+                                onChange={(e) => setEditingTodoProjectId(e.target.value)}
+                              >
+                                <option value="">未归类</option>
+                                {customProjects.map(p => (
+                                  <option key={p.id} value={p.id}>{p.icon} {p.name}</option>
+                                ))}
+                              </select>
+                            </label>
+                          )}
                           <label className="option-field small">
                             <span>📅 截止</span>
                             <input
@@ -586,10 +894,28 @@ function App() {
                       </div>
                     ) : (
                       <>
-                        <span className="todo-text" onDoubleClick={() => startEditing(todo)}>
+                        <div className="todo-text" onDoubleClick={() => startEditing(todo)}>
                           {todo.pinned && <span className="pin-icon">📌</span>}
-                          {todo.text}
-                        </span>
+                          <span>{todo.title}</span>
+                        </div>
+                        {todo.description && (
+                          <div className="todo-desc-wrap">
+                            <div
+                              className={`todo-description ${isLongDesc && !isDescExpanded ? 'clamped' : ''}`}
+                              onDoubleClick={() => startEditing(todo)}
+                            >
+                              {todo.description}
+                            </div>
+                            {isLongDesc && (
+                              <button
+                                className="desc-toggle-btn"
+                                onClick={() => toggleDescriptionExpand(todo.id)}
+                              >
+                                {isDescExpanded ? '收起说明' : '展开全部'}
+                              </button>
+                            )}
+                          </div>
+                        )}
                         <div className="todo-meta">
                           <span className="tag priority-tag" style={{ background: pri.color + '20', color: pri.color }}>
                             {pri.icon} {pri.label}
@@ -634,6 +960,51 @@ function App() {
           <span>{completedCount} 项已完成</span>
         </footer>
       </main>
+
+      {showAiModal && (
+        <div className="modal-backdrop" onClick={() => setShowAiModal(false)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3>🤖 导入 / 更新 AI 计划</h3>
+              <button className="clear-small" onClick={() => setShowAiModal(false)}>×</button>
+            </div>
+            <p className="modal-hint">
+              支持粘贴 <code>{`{ "projects": [...], "todos": [...] }`}</code> 或任务数组 <code>[{`{ "title": "...", "description": "..." }`}]</code>。
+              若由本机 AI 工具直接编辑 <code>data/plan.json</code>，页面会自动同步。
+            </p>
+            <div className="modal-mode-row">
+              <label>
+                <input
+                  type="radio"
+                  name="aiMode"
+                  checked={aiImportMode === 'merge'}
+                  onChange={() => setAiImportMode('merge')}
+                /> 合并 / 按 ID 更新
+              </label>
+              <label>
+                <input
+                  type="radio"
+                  name="aiMode"
+                  checked={aiImportMode === 'replace'}
+                  onChange={() => setAiImportMode('replace')}
+                /> 覆盖当前计划
+              </label>
+            </div>
+            <textarea
+              className="modal-textarea"
+              rows={8}
+              placeholder='{"todos":[{"id":"t1","title":"完成接口联调","description":"1. 核对字段\n2. 跑通测试","priority":"high"}]}'
+              value={aiJsonInput}
+              onChange={(e) => setAiJsonInput(e.target.value)}
+            />
+            {aiImportError && <div className="modal-error">{aiImportError}</div>}
+            <div className="modal-actions">
+              <button className="btn-cancel" onClick={() => setShowAiModal(false)}>取消</button>
+              <button className="btn-confirm" onClick={applyAiJsonImport}>应用计划</button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }
